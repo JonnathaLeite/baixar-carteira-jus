@@ -1,0 +1,96 @@
+# Fica na ramificação "atualizacao" do repositório público, junto com os pacotes montados (scripts/publicar.py --lancar).
+# Cria a versão, de onde os programas instalados se atualizam, e confere com um programa antigo de verdade.
+# Se algum dos dois sistemas não atualizar, a versão é recolhida na hora.
+name: Lançar versão
+on:
+  push:
+    branches: [atualizacao]
+permissions:
+  contents: write
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  criar:
+    runs-on: ubuntu-latest
+    outputs: { versao: "${{ steps.v.outputs.versao }}", windows: "${{ steps.v.outputs.windows }}", mac: "${{ steps.v.outputs.mac }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          { echo "versao=$(cat versao.txt)"
+            echo "windows=$([ -f pacotes/releases.win.json ] && echo sim)"
+            echo "mac=$([ -f pacotes/releases.osx.json ] && echo sim)"; } >> "$GITHUB_OUTPUT"
+      - run: |
+          V="v${{ steps.v.outputs.versao }}"
+          gh release delete "$V" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$V" pacotes/* --target main --title "Carteira Jus" --notes "Atualização do Carteira Jus." --latest
+  windows:
+    needs: criar
+    if: needs.criar.outputs.windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest "https://raw.githubusercontent.com/${{ github.repository }}/7041f2e4b7f31eafd1674877ba28524e0eb7fb23/CarteiraJus.exe" -OutFile antigo.exe
+          Start-Process .\antigo.exe -ArgumentList "/S" -Wait
+          $raiz = Join-Path $env:LOCALAPPDATA "JL.CarteiraJus"; $exe = "$raiz\current\CarteiraJus.exe"
+          Get-Process CarteiraJus -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+          Write-Host "Antes:"; Select-String "<version>" "$raiz\current\sq.version" | % Line
+          $dados = Join-Path $env:LOCALAPPDATA "CarteiraJus"; New-Item -ItemType Directory -Force -Path $dados | Out-Null
+          # Sem isso, a checagem de atualização bate na API do GitHub sem se identificar e esbarra no
+          # limite de pedidos anônimos; só a conferência automática cria esse arquivo (apagado ao final).
+          Set-Content -Path (Join-Path $dados "token_teste.txt") -Value "${{ github.token }}" -NoNewline
+          $log = Join-Path $dados "logs\sistema.log"
+          # Até 4 tentativas, reabrindo o programa: a checagem de atualização, de vez em quando, trava
+          # sozinha num pedido à API do GitHub (fora do nosso controle); reabrir tenta de novo do zero.
+          for ($rodada = 1; $rodada -le 4; $rodada++) {
+            for ($i = 0; $i -lt 60; $i++) { if ((Test-Path $log) -and (Select-String "baixada; aguardando" $log -Quiet)) { break }; Start-Sleep 1 }
+            if ((Test-Path $log) -and (Select-String "baixada; aguardando" $log -Quiet)) { break }
+            Get-Process CarteiraJus -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+            Start-Process $exe
+          }
+          Get-Content $log
+          if (-not (Select-String "baixada; aguardando" $log -Quiet)) { throw "O programa antigo nao achou a versao nova" }
+          Get-Process CarteiraJus | Stop-Process -Force; Start-Sleep 3
+          Start-Process $exe
+          for ($i = 0; $i -lt 90 -and -not (Select-String "versão ${{ needs.criar.outputs.versao }}" $log -Encoding utf8 -Quiet); $i++) { Start-Sleep 1 }
+          Start-Sleep 15; Get-Content $log -Tail 12
+          if (-not (Select-String "versão ${{ needs.criar.outputs.versao }}" $log -Encoding utf8 -Quiet)) { throw "Nao atualizou" }
+          if (-not (Get-Process CarteiraJus -ErrorAction SilentlyContinue)) { throw "Nao ficou aberto" }
+  mac:
+    needs: criar
+    if: needs.criar.outputs.mac
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - run: |
+          curl -fsSLo antigo.pkg "https://raw.githubusercontent.com/${{ github.repository }}/7041f2e4b7f31eafd1674877ba28524e0eb7fb23/CarteiraJus.pkg"
+          installer -pkg antigo.pkg -target CurrentUserHomeDirectory
+          APP="$HOME/Applications/Carteira Jus.app"
+          DADOS="$HOME/Library/Application Support/CarteiraJus"; LOG="$DADOS/logs/sistema.log"
+          mkdir -p "$DADOS"
+          # Sem isso, a checagem de atualização bate na API do GitHub sem se identificar e esbarra no
+          # limite de pedidos anônimos (é o que travava toda vez aqui no Mac); só a conferência cria esse arquivo.
+          printf '%s' "${{ github.token }}" > "$DADOS/token_teste.txt"
+          # Até 4 tentativas, reabrindo o programa: a checagem de atualização, de vez em quando, trava
+          # sozinha num pedido à API do GitHub (fora do nosso controle); reabrir tenta de novo do zero.
+          for rodada in 1 2 3 4; do
+            open "$APP"
+            for i in $(seq 60); do grep -q "baixada; aguardando" "$LOG" 2>/dev/null && break; sleep 1; done
+            grep -q "baixada; aguardando" "$LOG" 2>/dev/null && break
+            pkill -f "Carteira Jus.app/Contents/MacOS/CarteiraJus" 2>/dev/null; sleep 2
+          done
+          cat "$LOG"; grep -q "baixada; aguardando" "$LOG"
+          pkill -f "Carteira Jus.app/Contents/MacOS/CarteiraJus"; sleep 3; open "$APP"
+          for i in $(seq 90); do grep -q "versão ${{ needs.criar.outputs.versao }}" "$LOG" && break; sleep 1; done
+          sleep 15; tail -12 "$LOG"; grep -q "versão ${{ needs.criar.outputs.versao }}" "$LOG"
+          pgrep -f "Carteira Jus.app/Contents/MacOS/CarteiraJus"
+  recolher:
+    if: failure()
+    needs: [criar, windows, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release edit "v${{ needs.criar.outputs.versao }}" --draft
